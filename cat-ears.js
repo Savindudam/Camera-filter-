@@ -13,7 +13,16 @@ lightCanvas.width = lightCanvas.height = 8;
 const lightCtx = lightCanvas.getContext('2d', { willReadFrequently: true });
 
 /* ---------- TUNING (units = face widths) ---------- */
-const CFG = { earSpread: 0.36, earLift: 0.14, earBack: -0.12, earHalfW: 0.24, earH: 0.52 };
+const CFG = { earSpread: 0.36, earLift: 0.12, earBack: -0.12, earHalfW: 0.27, earH: 0.45 };
+const THEMES = {
+    cream: { h: 30, s: 50, base: 83, fur: [76, 84, 91, 97] },
+    cocoa: { h: 22, s: 36, base: 34, fur: [28, 36, 45, 58] },
+    black: { h: 260, s: 8, base: 13, fur: [9, 15, 23, 36] }
+};
+const THEME = THEMES.cream;                 // try THEMES.cocoa or THEMES.black
+const BEAUTY = 'brightness(1.1) contrast(0.95) saturate(1.12)';
+const layer = document.createElement('canvas');
+const layerCtx = layer.getContext('2d');
 
 /* ---------- TRACKER ---------- */
 async function initFaceDetector() {
@@ -91,7 +100,7 @@ const STRANDS = Array.from({ length: 1300 }, (_, i) => {
     const edge = i % 3 === 0;
     const t = 1 - Math.sqrt(Math.random());
     const s = edge ? Math.sign(Math.random() - 0.5) * rnd(0.82, 1) : rnd(-1, 1);
-    const len = rnd(0.05, 0.13) * (edge ? 1.2 : 1);
+    const len = rnd(0.035, 0.085);
     const q = Math.random();
     return { s, t, s2: s + s * len * 2, t2: t + len * 1.5, shade: q < 0.35 ? 0 : q < 0.7 ? 1 : q < 0.92 ? 2 : 3 };
 });
@@ -114,7 +123,7 @@ function makeEar(pose, side, lag, now) {
     const stretch = 1 + mood.perk * 0.12 - mood.grump * 0.2;
 
     const at = (s, t, dz = 0) => {
-        const half = CFG.earHalfW * Math.pow(Math.max(0, 1 - t), 0.75) * (1 + 0.35 * t);
+        const half = CFG.earHalfW * Math.pow(Math.max(0, 1 - Math.pow(Math.max(0, t), 1.5)), 0.85);
         const x = s * half, y = t * CFG.earH * stretch;
         const z = 0.11 * s * s * (1 - t) - (0.06 + mood.grump * 0.12) * t * t + dz;
         const a = base[0] + R[0]*x + U[0]*y + F[0]*z + lag[0] * t * t;
@@ -138,7 +147,7 @@ function outline(c, ear, sMax, t0, t1) {
 // horizontal gradient so one side catches the room light
 function lit(c, ear, hue, sat, L, a = 1) {
     const g = c.createLinearGradient(...ear.at(-1, 0.3), ...ear.at(1, 0.3));
-    const col = k => `hsla(${hue},${sat}%,${Math.min(92, L * light.amb * k)}%,${a})`;
+    const col = k => `hsla(${hue},${sat}%,${Math.min(98, L * light.amb * k)}%,${a})`;
     g.addColorStop(0, col(1 - light.dir * 0.4));
     g.addColorStop(1, col(1 + light.dir * 0.4));
     return g;
@@ -157,79 +166,97 @@ const BY_SHADE = [0, 1, 2, 3].map(n => STRANDS.filter(k => k.shade === n));
 function drawEar(c, ear, W) {
     c.save();
     c.lineCap = 'round';
-    c.shadowColor = 'rgba(0,0,0,0.4)';
-    c.shadowBlur = W * 0.07;
-    c.shadowOffsetY = W * 0.02;
-    outline(c, ear, 1, 0, 1);
-    c.fillStyle = lit(c, ear, 22, 18, 11);
+    c.shadowColor = 'rgba(60,35,30,0.25)';
+    c.shadowBlur = W * 0.06;
+    outline(c, ear, 1, -0.08, 1);
+    c.fillStyle = lit(c, ear, THEME.h, THEME.s, THEME.base);
     c.fill();
     c.shadowColor = 'transparent';
-
-    c.lineWidth = Math.max(0.7, W * 0.0045);
-    [7, 13, 21, 33].forEach((L, i) => {
-        c.strokeStyle = lit(c, ear, 24, 20, L, 0.85);
-        strokes(c, ear, BY_SHADE[i], 0.018);
+    c.lineWidth = Math.max(0.7, W * 0.004);
+    THEME.fur.forEach((L, i) => {
+        c.strokeStyle = lit(c, ear, THEME.h, THEME.s, L, 0.8);
+        strokes(c, ear, BY_SHADE[i], 0.012);
     });
-
     if (ear.front) {
-        outline(c, ear, 0.62, 0.05, 0.82);
-        const g = c.createLinearGradient(...ear.at(0, 0.05), ...ear.at(0, 0.82));
-        g.addColorStop(0, `hsl(345,38%,${30 * light.amb}%)`);
-        g.addColorStop(0.45, `hsl(348,55%,${62 * light.amb}%)`);
-        g.addColorStop(1, `hsl(350,45%,${48 * light.amb}%)`);
-        c.fillStyle = g;
-        c.shadowColor = c.strokeStyle = 'rgba(55,28,28,0.8)';
-        c.shadowBlur = W * 0.035;
-        c.lineWidth = W * 0.012;
-        c.stroke();
+        outline(c, ear, 0.6, 0.08, 0.78);
+        c.fillStyle = c.shadowColor = 'hsl(348,90%,81%)';
+        c.shadowBlur = W * 0.05;                   // feathered edge
         c.fill();
         c.shadowColor = 'transparent';
-        c.lineWidth = Math.max(0.6, W * 0.003);
-        c.strokeStyle = lit(c, ear, 30, 40, 84, 0.7);
-        strokes(c, ear, WISPS, 0.06);
+        c.lineWidth = Math.max(0.6, W * 0.0035);
+        c.strokeStyle = 'rgba(255,250,246,0.85)';
+        strokes(c, ear, WISPS, 0.05);
     }
+    // melt the base into the hair
+    const g = c.createLinearGradient(...ear.at(0, -0.06), ...ear.at(0, 0.24));
+    g.addColorStop(0, 'rgba(0,0,0,1)');
+    g.addColorStop(1, 'rgba(0,0,0,0)');
+    c.globalCompositeOperation = 'destination-out';
+    c.fillStyle = g;
+    c.fillRect(0, 0, c.canvas.width, c.canvas.height);
     c.restore();
 }
 
-/* ---------- NOSE + WHISKERS ---------- */
-function drawMuzzle(c, p, lag) {
-    const { r, u, f, W, pts } = p;
-    const nose = pts[4], k = W;
+/* ---------- BLUSH, NOSE, WHISKERS, SPARKLES ---------- */
+// draw in head space so shapes turn with the face (x right, y down, unit = face width)
+function onHead(c, p, at, draw) {
     c.save();
-    c.translate(nose[0], nose[1]);
-    c.transform(r[0], r[1], -u[0], -u[1], 0, 0);   // follows head perspective
-    c.beginPath();
-    c.moveTo(-0.065 * k, -0.02 * k);
-    c.quadraticCurveTo(0, -0.05 * k, 0.065 * k, -0.02 * k);
-    c.quadraticCurveTo(0.045 * k, 0.035 * k, 0, 0.05 * k);
-    c.quadraticCurveTo(-0.045 * k, 0.035 * k, -0.065 * k, -0.02 * k);
-    const g = c.createRadialGradient(-0.015 * k, -0.015 * k, 0, 0, 0, 0.075 * k);
-    g.addColorStop(0, `hsla(350,75%,${76 * light.amb}%,0.95)`);
-    g.addColorStop(1, `hsla(345,45%,${40 * light.amb}%,0.9)`);
-    c.fillStyle = g;
-    c.fill();
+    c.translate(at[0], at[1]);
+    c.transform(p.r[0] * p.W, p.r[1] * p.W, -p.u[0] * p.W, -p.u[1] * p.W, 0, 0);
+    draw();
     c.restore();
+}
 
-    for (const [pad, side] of [[pts[5], -1], [pts[6], 1]]) {
-        for (let i = 0; i < 4; i++) {
-            const len = (0.56 - Math.abs(i - 1.3) * 0.06) * W;
-            const lift = 0.22 - i * 0.16;
-            const root = add(pad, u, (0.04 - i * 0.022) * W);
-            const mid = add(add(add(root, r, side * len * 0.55), u, lift * len * 0.7), f, len * 0.22);
-            const end = add(add(add(root, r, side * len), u, (lift * 0.7 + lag[1]) * len), f, len * 0.05);
-            const th = W * 0.0055;
-            c.beginPath();                            // tapered hair
-            c.moveTo(root[0], root[1] - th);
-            c.quadraticCurveTo(mid[0], mid[1] - th / 2, end[0], end[1]);
-            c.quadraticCurveTo(mid[0], mid[1] + th / 2, root[0], root[1] + th);
-            c.shadowColor = 'rgba(0,0,0,0.35)';
-            c.shadowBlur = 2;
-            c.shadowOffsetY = 1;
-            c.fillStyle = `rgba(255,250,244,${0.95 - i * 0.07})`;
-            c.fill();
-            c.shadowColor = 'transparent';
+function drawMuzzle(c, p, time) {
+    const { r, u, f, W, pts } = p;
+    const pads = [[pts[5], -1], [pts[6], 1]];
+
+    for (const [pad, side] of pads) {
+        onHead(c, p, add(add(pad, r, side * 0.13 * W), u, 0.03 * W), () => {
+            c.scale(1, 0.6);
+            const g = c.createRadialGradient(0, 0, 0, 0, 0, 0.15);
+            g.addColorStop(0, 'rgba(255,105,135,0.38)');
+            g.addColorStop(1, 'rgba(255,105,135,0)');
+            c.fillStyle = g;
+            c.fillRect(-0.15, -0.15, 0.3, 0.3);
+        });
+        for (let i = 0; i < 3; i++) {
+            const root = add(add(pad, r, side * 0.03 * W), u, (0.02 - i * 0.035) * W);
+            const end = add(add(root, r, side * 0.32 * W), u, (0.08 - i * 0.075) * W);
+            const mid = add(add(add(root, r, side * 0.16 * W), u, (0.07 - i * 0.04) * W), f, 0.08 * W);
+            c.beginPath();
+            c.moveTo(root[0], root[1]);
+            c.quadraticCurveTo(mid[0], mid[1], end[0], end[1]);
+            c.lineCap = 'round';
+            c.lineWidth = Math.max(1, W * 0.007);
+            c.strokeStyle = 'rgba(255,255,255,0.75)';
+            c.stroke();
         }
     }
+
+    onHead(c, p, pts[4], () => {
+        c.beginPath();                              // little rounded button nose
+        c.moveTo(0, 0.045);
+        c.bezierCurveTo(-0.09, 0, -0.06, -0.05, 0, -0.035);
+        c.bezierCurveTo(0.06, -0.05, 0.09, 0, 0, 0.045);
+        c.fillStyle = 'rgba(255,140,165,0.92)';
+        c.fill();
+        c.beginPath();
+        c.ellipse(-0.022, -0.018, 0.016, 0.01, -0.3, 0, Math.PI * 2);
+        c.fillStyle = 'rgba(255,255,255,0.85)';
+        c.fill();
+    });
+
+    [[-0.7, 0.55], [0.72, 0.7], [-0.62, 0.95], [0.6, 0.15]].forEach(([a, b], i) => {
+        const size = 0.02 + 0.03 * Math.max(0, Math.sin(time / 320 + i * 1.8));
+        onHead(c, p, toWorld(p, a, b, 0), () => {
+            c.beginPath();
+            c.moveTo(0, -size);
+            for (const [x, y] of [[size, 0], [0, size], [-size, 0], [0, -size]]) c.quadraticCurveTo(0, 0, x, y);
+            c.fillStyle = 'rgba(255,248,220,0.9)';
+            c.fill();
+        });
+    });
 }
 
 /* ---------- COMPOSE ---------- */
@@ -241,8 +268,14 @@ function drawCatEars(c, w, h, face) {
     c.globalAlpha = face.alpha;
     [-1, 1].map((side, i) => makeEar(pose, side, lags[i], face.time))
         .sort((a, b) => b.depth - a.depth)             // far ear first
-        .forEach(ear => drawEar(c, ear, pose.W));
-    drawMuzzle(c, pose, lags[0]);
+        .forEach(ear => {
+            if (layer.width !== video.videoWidth) layer.width = video.videoWidth;
+            if (layer.height !== video.videoHeight) layer.height = video.videoHeight;
+            layerCtx.clearRect(0, 0, layer.width, layer.height);
+            drawEar(layerCtx, ear, pose.W);
+            c.drawImage(layer, 0, 0);
+        });
+    drawMuzzle(c, pose, face.time);
     c.restore();
 }
 
@@ -258,8 +291,8 @@ function sampleLight(p, now) {
         const y = 0.21 * d[i] + 0.72 * d[i + 1] + 0.07 * d[i + 2];
         if ((i / 4) % 8 < 4) left += y / 32; else right += y / 32;
     }
-    const amb = Math.min(1.35, Math.max(0.55, (left + right) / 260));
-    const dir = Math.min(1, Math.max(-1, (right - left) / 70));
+    const amb = Math.min(1.1, Math.max(0.9, (left + right) / 260));
+    const dir = Math.min(1, Math.max(-1, (right - left) / 160));
     light.amb += (amb - light.amb) * 0.25;
     light.dir += (dir - light.dir) * 0.25;
 }
@@ -337,6 +370,7 @@ function attachCatEarsButton() {
         catEarsBtn.classList.toggle('btn-primary', catEarsOn);
         catEarsBtn.classList.toggle('btn-secondary', !catEarsOn);
 
+        video.style.filter = catEarsOn ? BEAUTY : '';
         resetTracking();
         latestFace = null;
         fade = lastSeenAt = 0;
