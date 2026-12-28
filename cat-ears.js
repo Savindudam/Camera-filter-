@@ -1,38 +1,41 @@
 /* ---------- CAT EARS STATE ---------- */
 let catEarsOn = false;
-let latestFace = null;            // smoothed { x, y, width, height, roll } in video px
-let faceDetector = null;          // MediaPipe FaceDetector instance
+let latestFace = null;          // what drawCatEars() renders (also usable for photo capture)
+let faceDetector = null;        // MediaPipe FaceLandmarker (478 points + expressions)
 let faceDetectorReady = false;
-let lastDetectTime = 0;           // throttle detection
-let lastFaceSeenTime = 0;         // keep last position briefly if detection drops
-const FACE_HOLD_MS = 700;         // ms to hold the last known face before falling back
-const faceSmooth = { cx: 0, cy: 0, w: 0, h: 0, roll: 0, ready: false };
+let lastVideoTime = -1, lastDetectAt = 0, lastSeenAt = 0, lastFrameAt = 0;
+let fade = 0, twitch = { next: 0, start: 0, side: 1 };
+const HOLD_MS = 350;
+const mood = { perk: 0, grump: 0 };
+const light = { amb: 1, dir: 0, at: 0 };
+const lightCanvas = document.createElement('canvas');
+lightCanvas.width = lightCanvas.height = 8;
+const lightCtx = lightCanvas.getContext('2d', { willReadFrequently: true });
 
-/* ---------- MEDIAPIPE FACE DETECTOR ---------- */
+/* ---------- TUNING (units = face widths) ---------- */
+const CFG = { earSpread: 0.36, earLift: 0.14, earBack: -0.12, earHalfW: 0.24, earH: 0.52 };
 
+/* ---------- TRACKER ---------- */
 async function initFaceDetector() {
     try {
         catEarsStatus.textContent = 'Face tracker: loading…';
-        console.log('[cat-ears] loading MediaPipe tasks-vision…');
-
-        const vision = await import("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14");
-        const filesetResolver = await vision.FilesetResolver.forVisionTasks(
-            "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
-        );
-
-        faceDetector = await vision.FaceDetector.createFromOptions(filesetResolver, {
+        const base = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+        const vision = await import(base);
+        const files = await vision.FilesetResolver.forVisionTasks(base + "/wasm");
+        const create = delegate => vision.FaceLandmarker.createFromOptions(files, {
             baseOptions: {
-                modelAssetPath: "https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite",
-                delegate: "CPU"
+                modelAssetPath: "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
+                delegate
             },
             runningMode: "VIDEO",
-            minDetectionConfidence: 0.5
+            numFaces: 1,
+            outputFaceBlendshapes: true
         });
-
+        try { faceDetector = await create("GPU"); }
+        catch { faceDetector = await create("CPU"); }
         faceDetectorReady = true;
         catEarsStatus.textContent = 'Face tracker: ready ✓';
         catEarsStatus.style.color = '#27ae60';
-        console.log('[cat-ears] MediaPipe FaceDetector ready');
     } catch (e) {
         console.error('[cat-ears] MediaPipe failed to load:', e);
         catEarsStatus.textContent = 'Face tracker: unavailable';
@@ -40,342 +43,293 @@ async function initFaceDetector() {
     }
 }
 
-/* ---------- FACE GEOMETRY ---------- */
+/* ---------- ONE EURO FILTER (steady when still, fast when moving) ---------- */
+const alphaFor = (cutoff, dt) => 1 / (1 + 1 / (2 * Math.PI * cutoff * dt));
+class OneEuro {
+    constructor(minCut, beta) { this.minCut = minCut; this.beta = beta; this.x = null; this.v = 0; }
+    step(x, dt) {
+        if (this.x === null) return (this.x = x);
+        this.v += ((x - this.x) / dt - this.v) * alphaFor(1, dt);
+        this.x += (x - this.x) * alphaFor(this.minCut + this.beta * Math.abs(this.v), dt);
+        return this.x;
+    }
+}
+// sides, forehead, chin, nose tip, both whisker pads
+const IDS = [234, 454, 10, 152, 4, 206, 426];
+let filters = null, springs = null;
+function resetTracking() {
+    filters = IDS.map(() => [new OneEuro(1.2, 9), new OneEuro(1.2, 9), new OneEuro(0.7, 5)]);
+    springs = null;
+}
+resetTracking();
 
-// tasks-vision returns keypoints normalised to 0..1; guard against raw pixel coords
-function keypointToPixels(kp, vw, vh) {
-    if (!kp || !isFinite(kp.x) || !isFinite(kp.y)) return null;
-    let x = kp.x, y = kp.y;
-    if (Math.abs(x) <= 1.5 && Math.abs(y) <= 1.5) { x *= vw; y *= vh; }
-    return { x, y };
+/* ---------- VECTOR MATH ---------- */
+const add = (a, b, k = 1) => [a[0] + b[0] * k, a[1] + b[1] * k, a[2] + b[2] * k];
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const norm = a => { const l = Math.hypot(...a) || 1; return a.map(v => v / l); };
+const cross = (a, b) => [a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0]];
+const toWorld = (p, a, b, c) => add(add(add(p.o, p.r, a * p.W), p.u, b * p.W), p.f, c * p.W);
+
+// build a 3D head basis, predicting slightly ahead to hide camera latency
+function makePose(now, vw, vh) {
+    const lead = Math.min(now - lastDetectAt, 45) / 1000;
+    const pts = filters.map(f => f.map((q, i) => (q.x + q.v * lead) * (i === 1 ? vh : vw)));
+    const [L, R, top, chin] = pts;
+    const o = add(L, add(R, L, -1), 0.5);
+    const side = add(R, L, -1);
+    const W = Math.hypot(...side);
+    const r = norm(side);
+    const up = add(top, chin, -1);
+    const u = norm(add(up, r, -dot(up, r)));
+    const f = cross(r, u);                     // points out of the face
+    return { o, r, u, f, W, top: dot(add(top, o, -1), u) / W, pts };
 }
 
-// raw MediaPipe detection -> { cx, cy, w, h, roll, score }
-function buildFace(detection, vw, vh) {
-    const bb = detection.boundingBox;
-    const kp = detection.keypoints || [];
+/* ---------- FUR (generated once, re-projected every frame) ---------- */
+const rnd = (a, b) => a + Math.random() * (b - a);
+const STRANDS = Array.from({ length: 1300 }, (_, i) => {
+    const edge = i % 3 === 0;
+    const t = 1 - Math.sqrt(Math.random());
+    const s = edge ? Math.sign(Math.random() - 0.5) * rnd(0.82, 1) : rnd(-1, 1);
+    const len = rnd(0.05, 0.13) * (edge ? 1.2 : 1);
+    const q = Math.random();
+    return { s, t, s2: s + s * len * 2, t2: t + len * 1.5, shade: q < 0.35 ? 0 : q < 0.7 ? 1 : q < 0.92 ? 2 : 3 };
+});
+const WISPS = Array.from({ length: 80 }, (_, i) => {
+    const s = (i % 2 ? 1 : -1) * rnd(0.45, 0.72), t = rnd(0.06, 0.5);
+    return { s, t, s2: s * rnd(0.1, 0.55), t2: t + rnd(0.12, 0.3) };
+});
 
-    // BlazeFace keypoints: 0 = right eye, 1 = left eye, 2 = nose, 3 = mouth, 4/5 = ears
-    const eyeA = keypointToPixels(kp[0], vw, vh);
-    const eyeB = keypointToPixels(kp[1], vw, vh);
+/* ---------- 3D EAR ---------- */
+function makeEar(pose, side, lag, now) {
+    const age = (now - twitch.start) / 260;
+    const flick = twitch.side === side && age > 0 && age < 1 ? Math.sin(age * Math.PI * 2) * 0.18 : 0;
+    const tilt = side * (0.28 + mood.grump * 0.7 - mood.perk * 0.12 + flick);
+    const turn = side * 0.35;
+    const R0 = [Math.cos(tilt), -Math.sin(tilt), 0];
+    const U = [Math.sin(tilt), Math.cos(tilt), 0];
+    const R = [R0[0] * Math.cos(turn), R0[1] * Math.cos(turn), -Math.sin(turn)];
+    const F = [R0[0] * Math.sin(turn), R0[1] * Math.sin(turn), Math.cos(turn)];
+    const base = [side * CFG.earSpread, pose.top + CFG.earLift, CFG.earBack];
+    const stretch = 1 + mood.perk * 0.12 - mood.grump * 0.2;
 
-    let roll = 0;
-    if (eyeA && eyeB) {
-        roll = Math.atan2(eyeB.y - eyeA.y, eyeB.x - eyeA.x);
-        // keep the eye-line reference roughly horizontal
-        if (roll >  Math.PI / 2) roll -= Math.PI;
-        if (roll < -Math.PI / 2) roll += Math.PI;
-    }
-
-    return {
-        cx: bb.originX + bb.width / 2,
-        cy: bb.originY + bb.height / 2,
-        w: bb.width,
-        h: bb.height,
-        roll,
-        score: detection.categories?.[0]?.score ?? 1
+    const at = (s, t, dz = 0) => {
+        const half = CFG.earHalfW * Math.pow(Math.max(0, 1 - t), 0.75) * (1 + 0.35 * t);
+        const x = s * half, y = t * CFG.earH * stretch;
+        const z = 0.11 * s * s * (1 - t) - (0.06 + mood.grump * 0.12) * t * t + dz;
+        const a = base[0] + R[0]*x + U[0]*y + F[0]*z + lag[0] * t * t;
+        const b = base[1] + R[1]*x + U[1]*y + F[1]*z + lag[1] * t * t;
+        const c = base[2] + R[2]*x + U[2]*y + F[2]*z;
+        const w = toWorld(pose, a, b, c);
+        return [w[0], w[1]];
     };
+    const facing = add(add([0, 0, 0], pose.r, F[0]), add(pose.u, pose.f, 0), F[1]);
+    const front = add(facing, pose.f, F[2])[2] < 0;
+    return { at, front, side, depth: toWorld(pose, ...base)[2] };
 }
 
-// frame-rate independent EMA, ~70ms settle
-function smoothFace(raw, dt) {
-    if (!faceSmooth.ready) {
-        faceSmooth.cx = raw.cx;
-        faceSmooth.cy = raw.cy;
-        faceSmooth.w  = raw.w;
-        faceSmooth.h  = raw.h;
-        faceSmooth.roll = raw.roll;
-        faceSmooth.ready = true;
-        return;
-    }
-    const k = Math.min(1, Math.max(0.05, 1 - Math.exp(-dt / 70)));
-
-    faceSmooth.cx += (raw.cx - faceSmooth.cx) * k;
-    faceSmooth.cy += (raw.cy - faceSmooth.cy) * k;
-    faceSmooth.w  += (raw.w  - faceSmooth.w)  * k;
-    faceSmooth.h  += (raw.h  - faceSmooth.h)  * k;
-
-    let dRoll = raw.roll - faceSmooth.roll;
-    while (dRoll >  Math.PI) dRoll -= Math.PI * 2;
-    while (dRoll < -Math.PI) dRoll += Math.PI * 2;
-    faceSmooth.roll += dRoll * k;
-}
-
-/* ---------- EAR DRAWING ---------- */
-
-const FUR_DARK = '#2a221e';
-const FUR_MID  = '#3b312b';
-const FUR_DEEP = '#17120f';
-
-// draws one ear whose BASE CENTRE is at the current origin, growing toward -y
-function drawEar(c, w, h) {
-
-    // --- outer silhouette + soft drop shadow ---
-    c.save();
-    c.shadowColor = 'rgba(0, 0, 0, 0.45)';
-    c.shadowBlur = w * 0.35;
-    c.shadowOffsetY = w * 0.05;
-
+function outline(c, ear, sMax, t0, t1) {
     c.beginPath();
-    c.moveTo(-w * 0.50, 0);
-    c.bezierCurveTo(-w * 0.56, -h * 0.34, -w * 0.34, -h * 0.86, 0, -h);
-    c.bezierCurveTo( w * 0.34, -h * 0.86,  w * 0.56, -h * 0.34, w * 0.50, 0);
-    c.quadraticCurveTo(0, h * 0.13, -w * 0.50, 0);
+    for (let i = 0; i <= 12; i++) c.lineTo(...ear.at(-sMax, t0 + (t1 - t0) * i / 12));
+    for (let i = 12; i >= 0; i--) c.lineTo(...ear.at(sMax, t0 + (t1 - t0) * i / 12));
     c.closePath();
+}
 
-    const furGrad = c.createLinearGradient(0, 0, 0, -h);
-    furGrad.addColorStop(0,    FUR_MID);
-    furGrad.addColorStop(0.45, FUR_DARK);
-    furGrad.addColorStop(1,    FUR_DEEP);
-    c.fillStyle = furGrad;
-    c.fill();
-    c.restore();
+// horizontal gradient so one side catches the room light
+function lit(c, ear, hue, sat, L, a = 1) {
+    const g = c.createLinearGradient(...ear.at(-1, 0.3), ...ear.at(1, 0.3));
+    const col = k => `hsla(${hue},${sat}%,${Math.min(92, L * light.amb * k)}%,${a})`;
+    g.addColorStop(0, col(1 - light.dir * 0.4));
+    g.addColorStop(1, col(1 + light.dir * 0.4));
+    return g;
+}
 
-    // --- rim light along the outer edge ---
-    c.save();
-    c.strokeStyle = 'rgba(255, 226, 200, 0.5)';
-    c.lineWidth = Math.max(1, w * 0.022);
-    c.lineCap = 'round';
+function strokes(c, ear, list, dz) {
     c.beginPath();
-    c.moveTo(-w * 0.47, -h * 0.07);
-    c.bezierCurveTo(-w * 0.52, -h * 0.37, -w * 0.30, -h * 0.86, 0, -h * 0.985);
+    for (const k of list) {
+        c.moveTo(...ear.at(k.s, k.t));
+        c.quadraticCurveTo(...ear.at((k.s + k.s2) / 2, k.t + (k.t2 - k.t) * 0.7, dz), ...ear.at(k.s2, k.t2, dz / 2));
+    }
     c.stroke();
-    c.restore();
+}
+const BY_SHADE = [0, 1, 2, 3].map(n => STRANDS.filter(k => k.shade === n));
 
-    // --- inner ear ---
-    c.beginPath();
-    c.moveTo(-w * 0.30, -h * 0.07);
-    c.bezierCurveTo(-w * 0.33, -h * 0.36, -w * 0.17, -h * 0.68, 0, -h * 0.82);
-    c.bezierCurveTo( w * 0.17, -h * 0.68,  w * 0.33, -h * 0.36, w * 0.30, -h * 0.07);
-    c.quadraticCurveTo(0, -h * 0.005, -w * 0.30, -h * 0.07);
-    c.closePath();
-
-    const innerGrad = c.createLinearGradient(0, -h * 0.05, 0, -h * 0.85);
-    innerGrad.addColorStop(0,   'rgba(255, 148, 176, 0.96)');
-    innerGrad.addColorStop(0.6, 'rgba(255, 120, 156, 0.96)');
-    innerGrad.addColorStop(1,   'rgba(255, 200, 218, 0.92)');
-    c.fillStyle = innerGrad;
+function drawEar(c, ear, W) {
+    c.save();
+    c.lineCap = 'round';
+    c.shadowColor = 'rgba(0,0,0,0.4)';
+    c.shadowBlur = W * 0.07;
+    c.shadowOffsetY = W * 0.02;
+    outline(c, ear, 1, 0, 1);
+    c.fillStyle = lit(c, ear, 22, 18, 11);
     c.fill();
+    c.shadowColor = 'transparent';
 
-    // depth shading inside the inner ear
-    c.save();
-    c.clip();                                   // fill() leaves the path active
-    const depth = c.createRadialGradient(0, -h * 0.16, w * 0.04, 0, -h * 0.16, w * 0.78);
-    depth.addColorStop(0, 'rgba(150, 42, 74, 0.50)');
-    depth.addColorStop(1, 'rgba(150, 42, 74, 0)');
-    c.fillStyle = depth;
-    c.fillRect(-w, -h, w * 2, h * 1.2);
-    c.restore();
+    c.lineWidth = Math.max(0.7, W * 0.0045);
+    [7, 13, 21, 33].forEach((L, i) => {
+        c.strokeStyle = lit(c, ear, 24, 20, L, 0.85);
+        strokes(c, ear, BY_SHADE[i], 0.018);
+    });
 
-    // --- inner fur strokes ---
-    c.save();
-    c.lineCap = 'round';
-    c.strokeStyle = 'rgba(255, 240, 245, 0.7)';
-    for (let i = 0; i < 5; i++) {
-        const t  = i / 4;
-        const bx = (t - 0.5) * w * 0.40;
-        const by = -h * (0.10 + Math.abs(t - 0.5) * 0.28);
-        c.lineWidth = Math.max(1, w * 0.020);
-        c.beginPath();
-        c.moveTo(bx, by);
-        c.quadraticCurveTo(
-            bx + (t - 0.5) * w * 0.07, by - h * 0.13,
-            bx + (t - 0.5) * w * 0.12, by - h * 0.28
-        );
+    if (ear.front) {
+        outline(c, ear, 0.62, 0.05, 0.82);
+        const g = c.createLinearGradient(...ear.at(0, 0.05), ...ear.at(0, 0.82));
+        g.addColorStop(0, `hsl(345,38%,${30 * light.amb}%)`);
+        g.addColorStop(0.45, `hsl(348,55%,${62 * light.amb}%)`);
+        g.addColorStop(1, `hsl(350,45%,${48 * light.amb}%)`);
+        c.fillStyle = g;
+        c.shadowColor = c.strokeStyle = 'rgba(55,28,28,0.8)';
+        c.shadowBlur = W * 0.035;
+        c.lineWidth = W * 0.012;
         c.stroke();
-    }
-    c.restore();
-
-    // --- tufts at the tip ---
-    c.save();
-    c.strokeStyle = 'rgba(42, 34, 30, 0.95)';
-    c.lineCap = 'round';
-    for (let i = -1; i <= 1; i++) {
-        c.lineWidth = Math.max(1, w * 0.035);
-        c.beginPath();
-        c.moveTo(0, -h * 0.97);
-        c.quadraticCurveTo(i * w * 0.10, -h * 1.05, i * w * 0.16, -h * 1.14);
-        c.stroke();
-    }
-    c.restore();
-
-    // --- fur tufts at the base so the ear melts into the hair ---
-    c.save();
-    c.fillStyle = 'rgba(42, 34, 30, 0.9)';
-    for (let i = 0; i < 5; i++) {
-        const px = -w * 0.42 + (i / 4) * w * 0.84;
-        const tw = w * 0.11;
-        const th = h * (0.10 + (i % 2) * 0.05);
-        c.beginPath();
-        c.moveTo(px - tw / 2, 0);
-        c.quadraticCurveTo(px, th * 1.3, px + tw / 2, 0);
-        c.closePath();
         c.fill();
+        c.shadowColor = 'transparent';
+        c.lineWidth = Math.max(0.6, W * 0.003);
+        c.strokeStyle = lit(c, ear, 30, 40, 84, 0.7);
+        strokes(c, ear, WISPS, 0.06);
     }
     c.restore();
 }
 
-/* ---------- FACE FUR ---------- */
-
-function drawWhiskers(c, hw, hh) {
+/* ---------- NOSE + WHISKERS ---------- */
+function drawMuzzle(c, p, lag) {
+    const { r, u, f, W, pts } = p;
+    const nose = pts[4], k = W;
     c.save();
-    c.lineCap = 'round';
-    for (const side of [-1, 1]) {
-        for (let i = 0; i < 3; i++) {
-            const spreadAng = (i - 1) * 0.30;
-            const baseX = side * hw * 0.235;
-            const baseY = hh * (0.02 + i * 0.085);
-            const len   = hw * (0.50 - i * 0.05);
-            const endX  = baseX + side * len * Math.cos(spreadAng);
-            const endY  = baseY + len * Math.sin(spreadAng) * 0.8;
-            const ctrlX = baseX + side * len * 0.55;
-            const ctrlY = baseY + len * Math.sin(spreadAng) * 0.18 - len * 0.06;
-
-            // soft shadow so the whisker still reads on pale skin
-            c.beginPath();
-            c.lineWidth = Math.max(1, hw * 0.016);
-            c.strokeStyle = 'rgba(0, 0, 0, 0.16)';
-            c.moveTo(baseX, baseY + hw * 0.014);
-            c.quadraticCurveTo(ctrlX, ctrlY + hw * 0.014, endX, endY + hw * 0.014);
-            c.stroke();
-
-            c.beginPath();
-            c.lineWidth = Math.max(1, hw * 0.011);
-            c.strokeStyle = 'rgba(255, 255, 255, 0.9)';
-            c.moveTo(baseX, baseY);
-            c.quadraticCurveTo(ctrlX, ctrlY, endX, endY);
-            c.stroke();
-        }
-    }
+    c.translate(nose[0], nose[1]);
+    c.transform(r[0], r[1], -u[0], -u[1], 0, 0);   // follows head perspective
+    c.beginPath();
+    c.moveTo(-0.065 * k, -0.02 * k);
+    c.quadraticCurveTo(0, -0.05 * k, 0.065 * k, -0.02 * k);
+    c.quadraticCurveTo(0.045 * k, 0.035 * k, 0, 0.05 * k);
+    c.quadraticCurveTo(-0.045 * k, 0.035 * k, -0.065 * k, -0.02 * k);
+    const g = c.createRadialGradient(-0.015 * k, -0.015 * k, 0, 0, 0, 0.075 * k);
+    g.addColorStop(0, `hsla(350,75%,${76 * light.amb}%,0.95)`);
+    g.addColorStop(1, `hsla(345,45%,${40 * light.amb}%,0.9)`);
+    c.fillStyle = g;
+    c.fill();
     c.restore();
-}
 
-function drawCheekFur(c, hw, hh) {
-    c.save();
-    c.lineCap = 'round';
-    c.strokeStyle = 'rgba(42, 34, 30, 0.8)';
-    for (const side of [-1, 1]) {
+    for (const [pad, side] of [[pts[5], -1], [pts[6], 1]]) {
         for (let i = 0; i < 4; i++) {
-            const bx = side * hw * (0.29 + i * 0.012);
-            const by = hh * (-0.12 + i * 0.105);
-            const len = hw * (0.17 - i * 0.022);
-            c.lineWidth = Math.max(1, hw * 0.015);
-            c.beginPath();
-            c.moveTo(bx, by);
-            c.quadraticCurveTo(
-                bx + side * len * 0.55, by + len * 0.18,
-                bx + side * len,        by + len * 0.60
-            );
-            c.stroke();
+            const len = (0.56 - Math.abs(i - 1.3) * 0.06) * W;
+            const lift = 0.22 - i * 0.16;
+            const root = add(pad, u, (0.04 - i * 0.022) * W);
+            const mid = add(add(add(root, r, side * len * 0.55), u, lift * len * 0.7), f, len * 0.22);
+            const end = add(add(add(root, r, side * len), u, (lift * 0.7 + lag[1]) * len), f, len * 0.05);
+            const th = W * 0.0055;
+            c.beginPath();                            // tapered hair
+            c.moveTo(root[0], root[1] - th);
+            c.quadraticCurveTo(mid[0], mid[1] - th / 2, end[0], end[1]);
+            c.quadraticCurveTo(mid[0], mid[1] + th / 2, root[0], root[1] + th);
+            c.shadowColor = 'rgba(0,0,0,0.35)';
+            c.shadowBlur = 2;
+            c.shadowOffsetY = 1;
+            c.fillStyle = `rgba(255,250,244,${0.95 - i * 0.07})`;
+            c.fill();
+            c.shadowColor = 'transparent';
         }
     }
-    c.restore();
 }
 
 /* ---------- COMPOSE ---------- */
-
 function drawCatEars(c, w, h, face) {
-    let cx, cy, headW, headH, roll;
-
-    if (face) {
-        cx    = face.x + face.width / 2;
-        cy    = face.y + face.height / 2;
-        headW = face.width  * 1.08;
-        headH = face.height * 1.05;
-        roll  = face.roll || 0;
-    } else {
-        // fallback: assume a centred head
-        headW = w * 0.28;
-        headH = w * 0.34;
-        cx    = w * 0.5;
-        cy    = h * 0.52;
-        roll  = 0;
-    }
-
+    if (!face || !video.videoWidth) return;
+    const { pose, lags } = face;
     c.save();
-    c.translate(cx, cy);
-    c.rotate(roll);
-
-    // face fur first, ears on top
-    if (face) {
-        drawCheekFur(c, headW, headH);
-        drawWhiskers(c, headW, headH);
-    }
-
-    // ear geometry in head-local space
-    const earW   = headW * 0.44;
-    const earH   = headW * 0.54;
-    const spread = headW * 0.27;
-    const baseY  = -headH * 0.48;
-    const tilt   = 0.22;
-
-    c.save();
-    c.translate(-spread, baseY);
-    c.rotate(-tilt);
-    drawEar(c, earW, earH);
-    c.restore();
-
-    c.save();
-    c.translate(spread, baseY);
-    c.rotate(tilt);
-    drawEar(c, earW, earH);
-    c.restore();
-
+    c.scale(w / video.videoWidth, h / video.videoHeight);
+    c.globalAlpha = face.alpha;
+    [-1, 1].map((side, i) => makeEar(pose, side, lags[i], face.time))
+        .sort((a, b) => b.depth - a.depth)             // far ear first
+        .forEach(ear => drawEar(c, ear, pose.W));
+    drawMuzzle(c, pose, lags[0]);
     c.restore();
 }
 
-/* ---------- RENDER LOOP (overlay) ---------- */
+/* ---------- ROOM LIGHT ---------- */
+function sampleLight(p, now) {
+    if (now - light.at < 300) return;
+    light.at = now;
+    const s = p.W;
+    lightCtx.drawImage(video, p.o[0] - s / 2, p.o[1] - s / 2, s, s, 0, 0, 8, 8);
+    const d = lightCtx.getImageData(0, 0, 8, 8).data;
+    let left = 0, right = 0;
+    for (let i = 0; i < d.length; i += 4) {
+        const y = 0.21 * d[i] + 0.72 * d[i + 1] + 0.07 * d[i + 2];
+        if ((i / 4) % 8 < 4) left += y / 32; else right += y / 32;
+    }
+    const amb = Math.min(1.35, Math.max(0.55, (left + right) / 260));
+    const dir = Math.min(1, Math.max(-1, (right - left) / 70));
+    light.amb += (amb - light.amb) * 0.25;
+    light.dir += (dir - light.dir) * 0.25;
+}
 
+/* ---------- TRACK ---------- */
+function detect(now) {
+    const result = faceDetector.detectForVideo(video, now);
+    const lm = result.faceLandmarks?.[0];
+    if (!lm) return;
+    const gap = (now - lastDetectAt) / 1000;
+    if (gap > HOLD_MS / 1000) resetTracking();          // snap after a dropout
+    const dt = Math.min(0.1, Math.max(0.008, gap));
+    IDS.forEach((id, i) => [lm[id].x, lm[id].y, lm[id].z].forEach((v, j) => filters[i][j].step(v, dt)));
+    lastDetectAt = lastSeenAt = now;
+
+    const shapes = {};
+    for (const s of result.faceBlendshapes?.[0]?.categories || []) shapes[s.categoryName] = s.score;
+    mood.perk += ((shapes.browInnerUp || 0) - mood.perk) * 0.25;
+    mood.grump += (((shapes.browDownLeft || 0) + (shapes.browDownRight || 0)) / 2 - mood.grump) * 0.25;
+}
+
+// ear tips are springs, so they lag and wobble when the head moves
+function stepSprings(pose, dt) {
+    const targets = [-1, 1].map(s => toWorld(pose, s * CFG.earSpread, pose.top + 0.5, CFG.earBack));
+    springs = springs || targets.map(t => ({ p: [...t], v: [0, 0, 0] }));
+    return springs.map((s, i) => {
+        for (let n = 0; n < 4; n++) {
+            s.v = s.v.map((v, j) => v + ((targets[i][j] - s.p[j]) * 260 - v * 17) * dt / 4);
+            s.p = add(s.p, s.v, dt / 4);
+        }
+        const d = add(s.p, targets[i], -1);
+        const clamp = v => Math.max(-0.16, Math.min(0.16, v / pose.W));
+        return [clamp(dot(d, pose.r)), clamp(dot(d, pose.u))];
+    });
+}
+
+/* ---------- RENDER LOOP ---------- */
 function overlayLoop(now) {
+    const dt = Math.min(0.05, (now - lastFrameAt) / 1000);
+    lastFrameAt = now;
     overlayCtx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
 
     if (catEarsOn && video.videoWidth && faceDetectorReady) {
-        const elapsed = now - lastDetectTime;
-
-        // detect at ~30fps
-        if (elapsed > 33) {
-            lastDetectTime = now;
-            try {
-                const result = faceDetector.detectForVideo(video, performance.now());
-
-                let best = null;
-                if (result && result.detections) {
-                    for (const d of result.detections) {
-                        const bb = d.boundingBox;
-                        const score = (d.categories?.[0]?.score ?? 1) * bb.width * bb.height;
-                        if (!best || score > best.score) best = { d, score };
-                    }
-                }
-
-                if (best) {
-                    const raw = buildFace(best.d, video.videoWidth, video.videoHeight);
-                    smoothFace(raw, elapsed);
-                    lastFaceSeenTime = now;
-
-                    latestFace = {
-                        x: faceSmooth.cx - faceSmooth.w / 2,
-                        y: faceSmooth.cy - faceSmooth.h / 2,
-                        width: faceSmooth.w,
-                        height: faceSmooth.h,
-                        roll: faceSmooth.roll
-                    };
-                } else if (now - lastFaceSeenTime > FACE_HOLD_MS) {
-                    latestFace = null;
-                    faceSmooth.ready = false;   // re-snap next time a face appears
-                }
-            } catch (e) {
-                // detection failure: keep the last known position until the next tick
+        try {
+            if (video.currentTime !== lastVideoTime) {   // only new camera frames
+                lastVideoTime = video.currentTime;
+                detect(performance.now());
             }
+            const t = performance.now();
+            const seen = lastSeenAt && t - lastSeenAt < HOLD_MS;
+            fade += ((seen ? 1 : 0) - fade) * Math.min(1, dt * 12);
+
+            if (t > twitch.next) {
+                twitch = { start: t, side: Math.random() < 0.5 ? -1 : 1, next: t + rnd(2500, 7000) };
+            }
+            if (lastSeenAt && fade > 0.01) {
+                const pose = makePose(t, video.videoWidth, video.videoHeight);
+                sampleLight(pose, t);
+                latestFace = { pose, lags: stepSprings(pose, dt), alpha: fade, time: t };
+            } else latestFace = null;
+
+            drawCatEars(overlayCtx, overlayCanvas.width, overlayCanvas.height, latestFace);
+        } catch (e) {
+            console.warn('[cat-ears] frame skipped:', e);
         }
-
-        drawCatEars(overlayCtx, overlayCanvas.width, overlayCanvas.height, latestFace);
     }
-
     requestAnimationFrame(overlayLoop);
 }
 
 /* ---------- CAT EARS BUTTON ---------- */
-
 function attachCatEarsButton() {
     catEarsBtn.addEventListener('click', () => {
         catEarsOn = !catEarsOn;
@@ -383,18 +337,14 @@ function attachCatEarsButton() {
         catEarsBtn.classList.toggle('btn-primary', catEarsOn);
         catEarsBtn.classList.toggle('btn-secondary', !catEarsOn);
 
-        if (!catEarsOn) {
-            latestFace = null;
-            faceSmooth.ready = false;
-            lastFaceSeenTime = 0;
-            overlayCtx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
-        } else {
-            faceSmooth.ready = false;                       // snap to the first detection
-            lastFaceSeenTime = performance.now();
-            if (!faceDetectorReady) {
-                catEarsStatus.textContent = 'Face tracker: loading…';
-                catEarsStatus.style.color = '#999';
-            }
+        resetTracking();
+        latestFace = null;
+        fade = lastSeenAt = 0;
+        lastVideoTime = -1;
+        overlayCtx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
+        if (catEarsOn && !faceDetectorReady) {
+            catEarsStatus.textContent = 'Face tracker: loading…';
+            catEarsStatus.style.color = '#999';
         }
     });
 }
