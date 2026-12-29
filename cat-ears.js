@@ -1,14 +1,14 @@
 /* ---------- CAT EARS STATE ---------- */
 let catEarsOn = false;
-let latestFace = null;
-let faceDetector = null;
+let latestFace = null;          // what drawCatEars() renders (also usable for photo capture)
+let faceDetector = null;        // MediaPipe FaceLandmarker (478 points + expressions)
 let faceDetectorReady = false;
 let lastVideoTime = -1, lastDetectAt = 0, lastSeenAt = 0, lastFrameAt = 0;
 let fade = 0, twitch = { next: 0, start: 0, side: 1 };
 const HOLD_MS = 350;
 const mood = { perk: 0, grump: 0 };
 const light = { amb: 1, dir: 0, at: 0 };
-const BEAUTY = 'brightness(1.12) contrast(0.94) saturate(1.18) hue-rotate(-5deg)';
+const BEAUTY = 'brightness(1.15) contrast(0.92) saturate(1.15)';
 let mode = 0, lastLm = null;                // 0 off, 1 cat, 2 bunny
 
 /* ---------- TRACKER ---------- */
@@ -39,7 +39,7 @@ async function initFaceDetector() {
     }
 }
 
-/* ---------- ONE EURO FILTER ---------- */
+/* ---------- ONE EURO FILTER (steady when still, fast when moving) ---------- */
 const alphaFor = (cutoff, dt) => 1 / (1 + 1 / (2 * Math.PI * cutoff * dt));
 class OneEuro {
     constructor(minCut, beta) { this.minCut = minCut; this.beta = beta; this.x = null; this.v = 0; }
@@ -50,6 +50,7 @@ class OneEuro {
         return this.x;
     }
 }
+// sides, forehead, chin, nose tip, both whisker pads
 const IDS = [234, 454, 10, 152, 4, 206, 426];
 let filters = null, springs = null;
 function resetTracking() {
@@ -65,6 +66,7 @@ const norm = a => { const l = Math.hypot(...a) || 1; return a.map(v => v / l); }
 const cross = (a, b) => [a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0]];
 const toWorld = (p, a, b, c) => add(add(add(p.o, p.r, a * p.W), p.u, b * p.W), p.f, c * p.W);
 
+// build a 3D head basis, predicting slightly ahead to hide camera latency
 function makePose(now, vw, vh) {
     const lead = Math.min(now - lastDetectAt, 16) / 1000;
     const pts = filters.map(f => f.map((q, i) => (q.x + q.v * lead) * (i === 1 ? vh : vw)));
@@ -75,19 +77,19 @@ function makePose(now, vw, vh) {
     const r = norm(side);
     const up = add(top, chin, -1);
     const u = norm(add(up, r, -dot(up, r)));
-    const f = cross(r, u);
+    const f = cross(r, u);                     // points out of the face
     return { o, r, u, f, W, top: dot(add(top, o, -1), u) / W, pts };
 }
 
 const rnd = (a, b) => a + Math.random() * (b - a);
-const SHOW_FACE = true;
-let hair = [38, 28, 24];
+const SHOW_FACE = false;          // true = also draw nose, whiskers, blush, sparkles
+let hair = [38, 28, 24];          // sampled live from the top of your head
 
-/* ---------- PLUSH SPRITES ---------- */
+/* ---------- PLUSH SPRITES (painted once, then pinned to the head) ---------- */
 const PAD = 40, SW = 300;
 const bez = (a, b, c, d, t) => (1-t)**3*a + 3*(1-t)**2*t*b + 3*(1-t)*t*t*c + t**3*d;
 
-function makeSprite({ aspect, foot, belly, fur, shade, inner, glitter }) {
+function makeSprite({ aspect, foot, belly, fur, shade, inner, glitter, core = 0.6 }) {
     const h = SW * aspect, cv = document.createElement('canvas'), g = cv.getContext('2d');
     cv.width = SW + PAD * 2; cv.height = h + PAD * 2;
     const half = [[-foot, 0], [-belly, -0.5], [-belly * 0.62, -1.02], [0, -1]];
@@ -129,7 +131,7 @@ function makeSprite({ aspect, foot, belly, fur, shade, inner, glitter }) {
     g.restore();
     fuzz(1, fur, 1100, 22);
 
-    shape(0.6);
+    shape(core);
     g.fillStyle = g.shadowColor = inner;
     g.shadowBlur = 14;
     g.fill();
@@ -145,39 +147,33 @@ function makeSprite({ aspect, foot, belly, fur, shade, inner, glitter }) {
         }
         g.restore();
     }
-    fuzz(0.62, fur, 350, 18);
+    fuzz(core + 0.02, fur, 350, 18);                  // fur overlapping the inner ear
     return cv;
 }
 
 const STYLES = {
     1: { a: 0.40, b: 0.10, w: 0.50, tilt: 0.38,
-         aspect: 1.05, foot: 0.46, belly: 0.62, fur: '#f9b4cd', shade: '#ee8fb4aa', inner: '#e0508c', glitter: true },
+         aspect: 1.05, foot: 0.46, belly: 0.62, fur: '#f9b4cd', shade: '#ee8fb4aa', inner: '#e0508c', glitter: true, core: 0.52 },
     2: { a: 0.23, b: 0.12, w: 0.40, tilt: 0.20,
          aspect: 2.5, foot: 0.30, belly: 0.66, fur: '#fbf8f4', shade: '#ddd3ccaa', inner: '#e884dc', glitter: false }
 };
 for (const k in STYLES) STYLES[k].img = makeSprite(STYLES[k]);
 
-/* ---------- EARS (with lighting) ---------- */
+/* ---------- EARS ---------- */
 function drawEar(c, pose, side, lag, now) {
     const st = STYLES[mode], age = (now - twitch.start) / 260;
     const flick = twitch.side === side && age > 0 && age < 1 ? Math.sin(age * Math.PI * 2) * 0.16 : 0;
-    const tilt = side * (st.tilt + mood.grump * 0.55 - mood.perk * 0.18 + flick) + lag[0] * 1.6;
-    const stretch = 1 + mood.perk * 0.14 - mood.grump * 0.12 + lag[1] * 0.45;
+    const tilt = side * (st.tilt + mood.grump * 0.6 - mood.perk * 0.12 + flick) + lag[0] * 1.4;
+    const stretch = 1 + mood.perk * 0.1 - mood.grump * 0.15 + lag[1] * 0.5;
     const dir = (x, y, z) => [0, 1].map(i => pose.r[i] * x + pose.u[i] * y + pose.f[i] * z);
-    const R = dir(Math.cos(tilt), -Math.sin(tilt), -side * 0.22);
+    const R = dir(Math.cos(tilt), -Math.sin(tilt), -side * 0.25);
     const U = dir(Math.sin(tilt) * stretch, Math.cos(tilt) * stretch, 0);
-    const base = toWorld(pose, side * st.a, pose.top + st.b, -0.10);
+    const base = toWorld(pose, side * st.a, pose.top + st.b, -0.12);
     const k = st.w / SW, W = pose.W;
-
-    const lightDir = norm([-0.4, -0.7, 0.6]);
-    const N = norm(cross(R, U));
-    const lit = Math.max(0.35, Math.min(1, 0.55 + dot(N, lightDir) * 0.55));
-
     c.save();
     c.transform(R[0] * W, R[1] * W, -U[0] * W, -U[1] * W, base[0], base[1]);
-    c.globalAlpha *= lit;
-    c.shadowColor = 'rgba(255,180,200,0.35)';
-    c.shadowBlur = W * 0.08;
+    c.shadowColor = 'rgba(0,0,0,0.2)';
+    c.shadowBlur = W * 0.05;
     c.drawImage(st.img, -st.img.width / 2 * k, -(st.img.height - PAD) * k, st.img.width * k, st.img.height * k);
     c.restore();
 }
@@ -191,7 +187,7 @@ function smoothSkin(c) {
     c.beginPath();
     OVAL.forEach(i => c.lineTo(...P(i)));
     c.closePath();
-    for (const [i, j] of [[33, 133], [362, 263], [61, 291]]) {
+    for (const [i, j] of [[33, 133], [362, 263], [61, 291]]) {    // keep eyes and mouth sharp
         const a = P(i), b = P(j), dx = b[0] - a[0], dy = b[1] - a[1], len = Math.hypot(dx, dy);
         const x = (a[0] + b[0]) / 2, y = (a[1] + b[1]) / 2, ang = Math.atan2(dy, dx);
         c.moveTo(x + Math.cos(ang) * len * 0.75, y + Math.sin(ang) * len * 0.75);
@@ -223,42 +219,32 @@ const glow = (c, x, y, r, rgb, a) => {
 
 function drawFace(c, p) {
     const bunny = mode === 2;
-
     for (const [pad, side] of [[p.pts[5], -1], [p.pts[6], 1]]) {
         onHead(c, p, pad, () => {
-            glow(c, side * 0.11, 0.02, 0.22, '255,120,150', 0.42);
-            glow(c, side * 0.08, 0.01, 0.14, '255,180,200', 0.35);
-        });
-    }
-
-    for (const [pad, side] of [[p.pts[5], -1], [p.pts[6], 1]]) {
-        onHead(c, p, pad, () => {
+            glow(c, side * 0.09, -0.01, 0.17, '255,110,140', 0.3);
             c.lineCap = 'round';
-            c.lineWidth = bunny ? 0.009 : 0.0075;
-            c.strokeStyle = bunny ? 'rgba(40,25,25,0.8)' : 'rgba(255,255,255,0.92)';
-            for (let i = -2; i <= 2; i++) {
-                if (i === 0) continue;
-                const y = i * 0.055;
-                const x0 = bunny ? 0.03 : 0.06;
-                c.beginPath();
-                c.moveTo(side * x0, y);
-                c.quadraticCurveTo(side * (x0 + 0.13), y - 0.04, side * (bunny ? 0.42 : 0.28), y + i * 0.03);
-                c.stroke();
+            c.lineWidth = bunny ? 0.008 : 0.007;
+            c.strokeStyle = bunny ? 'rgba(30,20,20,0.85)' : 'rgba(255,255,255,0.9)';
+            for (let i = -1; i <= (bunny ? 1 : 0); i++) {
+                const y = i * 0.06 + (bunny ? 0.02 : -0.02), x = bunny ? 0.02 : 0.07;
+                for (const d of bunny ? [0] : [0, 0.045]) {
+                    c.beginPath();
+                    c.moveTo(side * x, y + d);
+                    c.quadraticCurveTo(side * (x + 0.1), y + d - 0.03, side * (bunny ? 0.36 : 0.23), y + d + i * 0.05);
+                    c.stroke();
+                }
             }
         });
     }
-
     onHead(c, p, p.pts[4], () => {
-        if (bunny) {
-            for (const x of [-0.08, 0.08, 0]) glow(c, x, 0.06, 0.11, '255,250,248', 0.9);
-        }
+        if (bunny) for (const x of [-0.075, 0.075, 0]) glow(c, x, 0.07, 0.13, '255,252,250', 1);
         c.beginPath();
-        c.moveTo(0, 0.045);
-        c.bezierCurveTo(-0.085, 0.005, -0.06, -0.045, 0, -0.032);
-        c.bezierCurveTo(0.06, -0.045, 0.085, 0.005, 0, 0.045);
-        c.fillStyle = bunny ? '#e080e0' : '#ffb6c8';
+        c.moveTo(0, 0.04);
+        c.bezierCurveTo(-0.08, 0, -0.055, -0.04, 0, -0.028);
+        c.bezierCurveTo(0.055, -0.04, 0.08, 0, 0, 0.04);
+        c.fillStyle = bunny ? '#d970d0' : '#ffb3c6';
         c.fill();
-        glow(c, -0.02, -0.014, 0.028, '255,255,255', 0.85);
+        glow(c, -0.018, -0.012, 0.022, '255,255,255', 1);
     });
 }
 
@@ -282,27 +268,6 @@ function drawHearts(c, time) {
     c.restore();
 }
 
-function drawSparkles(c, time, pose) {
-    const vw = video.videoWidth, vh = video.videoHeight;
-    c.save();
-    c.globalCompositeOperation = 'lighter';
-    for (let i = 0; i < 18; i++) {
-        const t = (time / 1200 + i * 0.37) % 1;
-        const angle = i * 1.7 + time / 800;
-        const dist = 0.18 + Math.sin(time / 400 + i) * 0.06;
-        const x = pose.o[0] + Math.cos(angle) * dist * pose.W;
-        const y = pose.o[1] + Math.sin(angle) * dist * pose.W * 0.7 - t * vh * 0.4;
-        const r = (2.5 + Math.sin(time / 300 + i) * 1.5) * (pose.W / 180);
-        const alpha = (1 - t) * 0.7;
-        glow(c, x, y, r * 3.5, '255,200,220', alpha * 0.6);
-        c.fillStyle = `rgba(255,255,255,${alpha})`;
-        c.beginPath();
-        c.arc(x, y, r, 0, Math.PI * 2);
-        c.fill();
-    }
-    c.restore();
-}
-
 /* ---------- COMPOSE ---------- */
 function drawCatEars(c, w, h, face) {
     if (!face || !mode || !video.videoWidth) return;
@@ -313,11 +278,8 @@ function drawCatEars(c, w, h, face) {
     smoothSkin(c);
     drawEar(c, pose, -1, lags[0], face.time);
     drawEar(c, pose, 1, lags[1], face.time);
-    if (SHOW_FACE) drawFace(c, pose);
-    if (mode === 1) {
-        drawHearts(c, face.time);
-        drawSparkles(c, face.time, pose);
-    }
+    drawFace(c, pose);
+    if (mode === 1) drawHearts(c, face.time);
     c.restore();
 }
 
@@ -328,7 +290,7 @@ function detect(now) {
     if (!lm) return;
     lastLm = lm;
     const gap = (now - lastDetectAt) / 1000;
-    if (gap > HOLD_MS / 1000) resetTracking();
+    if (gap > HOLD_MS / 1000) resetTracking();          // snap after a dropout
     const dt = Math.min(0.1, Math.max(0.008, gap));
     IDS.forEach((id, i) => [lm[id].x, lm[id].y, lm[id].z].forEach((v, j) => filters[i][j].step(v, dt)));
     lastDetectAt = lastSeenAt = now;
@@ -339,6 +301,7 @@ function detect(now) {
     mood.grump += (((shapes.browDownLeft || 0) + (shapes.browDownRight || 0)) / 2 - mood.grump) * 0.25;
 }
 
+// ear tips are springs, so they lag and wobble when the head moves
 function stepSprings(pose, dt) {
     const targets = [-1, 1].map(s => toWorld(pose, s * 0.36, pose.top + 0.5, -0.12));
     springs = springs || targets.map(t => ({ p: [...t], v: [0, 0, 0] }));
@@ -361,7 +324,7 @@ function overlayLoop(now) {
 
     if (catEarsOn && video.videoWidth && faceDetectorReady) {
         try {
-            if (video.currentTime !== lastVideoTime) {
+            if (video.currentTime !== lastVideoTime) {   // only new camera frames
                 lastVideoTime = video.currentTime;
                 detect(performance.now());
             }
@@ -388,7 +351,7 @@ function overlayLoop(now) {
 /* ---------- CAT EARS BUTTON ---------- */
 function attachCatEarsButton() {
     catEarsBtn.addEventListener('click', () => {
-        mode = (mode + 1) % 3;
+        mode = (mode + 1) % 3;                 // off → cat → bunny
         catEarsOn = mode > 0;
         catEarsBtn.textContent = ['🐱 Cat Ears: Off', '🐱 Cat Ears: On', '🐰 Bunny: On'][mode];
         catEarsBtn.classList.toggle('btn-primary', catEarsOn);
@@ -406,8 +369,3 @@ function attachCatEarsButton() {
         }
     });
 }
-
-// Call these once your video + canvases exist
-// initFaceDetector();
-// attachCatEarsButton();
-// overlayLoop(performance.now());
